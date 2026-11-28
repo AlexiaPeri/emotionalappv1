@@ -194,3 +194,33 @@ test("explains when the Gemini daily testing quota has been reached", async () =
   if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = previousKey;
 });
+
+test("answers a warm-up request without contacting Gemini", async () => {
+  const previousFetch = global.fetch;
+  let contacted = false;
+  global.fetch = async () => {
+    contacted = true;
+    throw new Error("should not be called");
+  };
+  const response = createResponse();
+  await handler(createRequest({ warmup: true }), response);
+  global.fetch = previousFetch;
+  assert.equal(response.statusCode, 204);
+  assert.equal(contacted, false);
+});
+
+test("uses the reflective delivery style by default", async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousFetch = global.fetch;
+  process.env.GEMINI_API_KEY = "test-key";
+  let sentStyle = "";
+  global.fetch = async (_url, options) => {
+    sentStyle = JSON.parse(options.body).input[0].content[0].annotations[0].style;
+    return { ok: true, status: 200, json: async () => ({ steps: [{ content: [{ type: "audio", data: "AAAA", mime_type: "audio/wav" }] }] }) };
+  };
+  await handler(createRequest({ text: "You feel angry.", model: "gemini-3.8-flash-lite-tts", voice: "Achird" }), createResponse());
+  global.fetch = previousFetch;
+  if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+  else process.env.GEMINI_API_KEY = previousKey;
+  assert.match(sentStyle, /calm, attentive friend/);
+});

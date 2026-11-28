@@ -2,7 +2,8 @@
 
 import { I18N, STORAGE_KEYS } from "./app-config.js";
 import { DeepgramRecognition } from "./deepgram-recognition.js";
-import { cleanTranscript, convertPronouns, isMeaningfulTranscript, normalizeSpokenText } from "./pronouns.js";
+import { cleanTranscript, convertPronouns, isMeaningfulTranscript } from "./pronouns.js";
+import { RepetitionVoice, VOICE_STYLES } from "./repetition-voice.js";
 
 const dom = {
   langButtons: document.querySelectorAll(".lang-btn"),
@@ -136,18 +137,17 @@ const dom = {
   settingsVoiceSummary: document.getElementById("tts-voice-summary"),
 };
 
-const GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+const urlParams = new URLSearchParams(window.location.search);
+// Voice experiments without a redeploy: ?voiceModel=flash and/or ?voiceStyle=grounded
+const GEMINI_TTS_MODEL = urlParams.get("voiceModel") === "flash" ? "gemini-3.8-flash-tts" : "gemini-3.8-flash-lite-tts";
+const GEMINI_TTS_STYLE = VOICE_STYLES.includes(urlParams.get("voiceStyle")) ? urlParams.get("voiceStyle") : "reflective";
 const GEMINI_REPETITION_VOICES = new Set(["Callirrhoe", "Umbriel"]);
 const savedRepetitionVoice = localStorage.getItem(STORAGE_KEYS.geminiVoice);
 const INTERIM_FINALIZE_MS = 1400;
 const SPEECH_END_FINALIZE_MS = 80;
 const RECOGNITION_WATCHDOG_MS = 12000;
-const MAX_TTS_CACHE_ENTRIES = 20;
-// If the repetition voice has not started within this delay, use the fallback voice.
-const TTS_FIRST_AUDIO_TIMEOUT_MS = 3000;
-const TTS_STALL_TIMEOUT_MS = 2500;
 // Add ?debug=voice to the URL to show repetition latency on screen.
-const VOICE_DEBUG = new URLSearchParams(window.location.search).get("debug") === "voice";
+const VOICE_DEBUG = urlParams.get("debug") === "voice";
 const EMOTION_BIAS_TERMS = [
   "overwhelmed",
   "anxious",
@@ -175,7 +175,6 @@ const state = {
   deepgramSupported: false,
   deepgramStartPromise: null,
   speechAvailable: true,
-  lastSpokenText: "",
   recognitionRestartTimer: null,
   recognitionInterimTimer: null,
   recognitionInterimText: "",
@@ -187,11 +186,6 @@ const state = {
   recognitionHandledCycleId: -1,
   currentAudio: null,
   recordedAudioResolve: null,
-  speechAbortController: null,
-  streamingSources: new Set(),
-  streamingPlaybackResolve: null,
-  ttsAudioCache: new Map(),
-  ttsPrefetch: null,
   voiceLatency: [],
   voiceFallbackCount: 0,
   durationMode: "recommended",
@@ -229,7 +223,14 @@ const GUIDANCE_AUDIO = {
   closing: new URL("../audio/03-closing.m4a", import.meta.url).href,
   grounding: new URL("../audio/04-grounding.m4a", import.meta.url).href,
 };
-const MOVEMENT_REMINDER_AUDIO = [];
+
+const repetitionVoice = new RepetitionVoice({
+  getAudioContext: getSharedAudioContext,
+  getVoice: () => state.repetitionVoice,
+  getLanguage: () => state.lang,
+  model: GEMINI_TTS_MODEL,
+  style: GEMINI_TTS_STYLE,
+});
 
 function t(key) {
   return I18N[state.lang][key] || key;
@@ -242,23 +243,6 @@ function getInitialLang() {
 
 function setStatus(message) {
   dom.status.textContent = message;
-}
-
-function updateButton() {
-  if (!dom.micButton) return;
-  dom.micButton.classList.remove("active", "speaking");
-  const label = document.getElementById("btn-label");
-  if (state.isSpeaking) {
-    dom.micButton.classList.add("speaking");
-    if (label) label.textContent = "…";
-  } else if (state.isActive) {
-    dom.micButton.classList.add("active");
-    if (label) label.textContent = t("sessionInProgress");
-  } else {
-    if (label) {
-      label.textContent = state.view === "practice" ? t("practiceStart") : t("navStart");
-    }
-  }
 }
 
 function renderFaq() {
@@ -484,7 +468,6 @@ function cancelClosingForNavigation(nextView) {
     if (dom.practiceFocus) dom.practiceFocus.hidden = false;
     if (dom.practiceSupportActions) dom.practiceSupportActions.hidden = false;
     if (dom.groundButton) dom.groundButton.hidden = false;
-    updateButton();
     scheduleRecognitionRestart(150);
     return;
   }
@@ -495,7 +478,6 @@ function cancelClosingForNavigation(nextView) {
   if (dom.practiceFocus) dom.practiceFocus.hidden = false;
   if (dom.practiceSupportActions) dom.practiceSupportActions.hidden = true;
   if (dom.groundButton) dom.groundButton.hidden = true;
-  updateButton();
 }
 
 function cancelGroundingForNavigation(nextView) {
@@ -507,7 +489,6 @@ function cancelGroundingForNavigation(nextView) {
   state.sessionPhase = "setup";
   state.isActive = false;
   document.body.classList.remove("session-active", "session-open", "session-complete", "session-closing");
-  updateButton();
 }
 
 function stopBreathingTone() {
@@ -549,7 +530,6 @@ function cancelOpeningForNavigation(nextView) {
   state.isSpeaking = false;
   state.sessionPhase = "setup";
   setSessionFocusMode(false);
-  updateButton();
 }
 
 function cancelGuidanceForNavigation(nextView) {
@@ -752,13 +732,6 @@ function renderNotes() {
   });
 }
 
-function formatSessionTime(ms) {
-  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${String(seconds).padStart(2, "0")}`;
-}
-
 function getSelectedDurationMinutes() {
   if (state.durationMode === "test") return 10 / 60;
   if (state.durationMode === "recommended") return 15;
@@ -854,19 +827,6 @@ function confirmCustomDuration() {
   closeCustomDurationPicker();
 }
 
-function updateSessionTimer() {
-  if (!dom.sessionTimer) return;
-  if (state.sessionPhase === "open") {
-    dom.sessionTimer.textContent = t("sessionOpenTimer");
-    return;
-  }
-  if (state.sessionPhase === "complete") {
-    dom.sessionTimer.textContent = t("sessionCompleteTimer");
-    return;
-  }
-  dom.sessionTimer.textContent = formatSessionTime(state.sessionEndsAt - Date.now());
-}
-
 function clearSessionTimer() {
   if (state.sessionTimerId) {
     clearInterval(state.sessionTimerId);
@@ -875,12 +835,19 @@ function clearSessionTimer() {
   state.sessionEndsAt = 0;
 }
 
-function playSessionChime() {
+// One AudioContext for every sound the app makes (voice, chime, breathing tones).
+// Create it from a click so mobile browsers allow it to play.
+function getSharedAudioContext() {
   const AudioContext = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContext) return;
-  if (!state.audioContext) state.audioContext = new AudioContext();
-  const context = state.audioContext;
-  context.resume?.();
+  if (!AudioContext) return null;
+  if (!state.audioContext) state.audioContext = new AudioContext({ latencyHint: "interactive" });
+  if (state.audioContext.state !== "running") state.audioContext.resume?.().catch(() => {});
+  return state.audioContext;
+}
+
+function playSessionChime() {
+  const context = getSharedAudioContext();
+  if (!context) return;
 
   [660, 880].forEach((frequency, index) => {
     const oscillator = context.createOscillator();
@@ -898,16 +865,8 @@ function playSessionChime() {
   });
 }
 
-function getBreathingAudioContext() {
-  const AudioContext = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContext) return null;
-  if (!state.audioContext) state.audioContext = new AudioContext();
-  state.audioContext.resume?.();
-  return state.audioContext;
-}
-
 function playBreathingTone(isInhale) {
-  const context = getBreathingAudioContext();
+  const context = getSharedAudioContext();
   if (!context) return;
   stopBreathingTone();
 
@@ -976,7 +935,7 @@ function runBreathingPhase(cycleId) {
 function startBreathingGuidance() {
   clearBreathingGuidance();
   stopSpeechPlayback();
-  getBreathingAudioContext();
+  getSharedAudioContext();
   setSessionFocusMode(true);
   setView("breathing");
 
@@ -1018,7 +977,6 @@ function showPracticeSetup(message = "") {
   }
   if (message) showPracticeSetupError(message);
   else clearPracticeSetupError();
-  updateButton();
 }
 
 function showPracticeLive() {
@@ -1061,21 +1019,7 @@ function showPracticeOpening(recordingMissing = false) {
 
 function stopSpeechPlayback() {
   speechSynthesis.cancel();
-  state.speechAbortController?.abort();
-  state.speechAbortController = null;
-  state.streamingSources.forEach((source) => {
-    try {
-      source.stop();
-    } catch {
-      // no-op
-    }
-  });
-  state.streamingSources.clear();
-  if (state.streamingPlaybackResolve) {
-    const resolveStreamingPlayback = state.streamingPlaybackResolve;
-    state.streamingPlaybackResolve = null;
-    resolveStreamingPlayback(false);
-  }
+  repetitionVoice.stop();
   if (state.currentAudio) {
     try {
       state.currentAudio.pause();
@@ -1124,20 +1068,10 @@ async function playGuidanceAudio(kind, statusMessage) {
   if (!source) return false;
 
   state.isSpeaking = true;
-  updateButton();
   setStatus(statusMessage);
   const completed = await playRecordedAudio(source);
   state.isSpeaking = false;
-  updateButton();
   return completed;
-}
-
-function getSpeechAudioContext() {
-  const AudioContext = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContext) return null;
-  if (!state.audioContext) state.audioContext = new AudioContext();
-  state.audioContext.resume?.();
-  return state.audioContext;
 }
 
 function clearRecognitionInterim() {
@@ -1218,7 +1152,7 @@ function createDeepgramRecognition() {
     language: state.lang,
     onTranscript: (transcript, _message, receivedAt) => handleRecognizedText(transcript, receivedAt),
     onEagerTranscript: (transcript) => prefetchRepetition(transcript),
-    onTurnResumed: () => cancelTtsPrefetch(),
+    onTurnResumed: () => repetitionVoice.cancelPrefetch(),
     onStatus: (status) => {
       if (status === "connecting" && state.isActive && !state.isSpeaking) setStatus(t("voiceConnecting"));
       if (status === "listening" && state.isActive && !state.isSpeaking) setStatus(t("listening"));
@@ -1243,7 +1177,6 @@ function fallBackToBrowserRecognition(error) {
     state.isActive = false;
     document.body.classList.remove("session-active");
     setStatus(error.name === "NotAllowedError" ? t("noMic") : t("noChrome"));
-    updateButton();
   }
 }
 
@@ -1303,256 +1236,11 @@ function pauseRecognitionForTts() {
   }
 }
 
-function createAudioBufferFromPcm(context, bytes) {
-  const sampleCount = Math.floor(bytes.byteLength / 2);
-  const audioBuffer = context.createBuffer(1, sampleCount, 24000);
-  const channel = audioBuffer.getChannelData(0);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
-  for (let index = 0; index < sampleCount; index += 1) {
-    channel[index] = view.getInt16(index * 2, true) / 32768;
-  }
-  return audioBuffer;
-}
-
-function cacheGeminiPcm(key, chunks, totalBytes) {
-  if (!totalBytes) return;
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  chunks.forEach((chunk) => {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  });
-  if (state.ttsAudioCache.size >= MAX_TTS_CACHE_ENTRIES) {
-    const oldestKey = state.ttsAudioCache.keys().next().value;
-    state.ttsAudioCache.delete(oldestKey);
-  }
-  state.ttsAudioCache.set(key, combined);
-}
-
-function ttsCacheKey(spokenText) {
-  return `${state.repetitionVoice}|${state.lang}|${spokenText.toLocaleLowerCase()}`;
-}
-
-function markFirstAudio(context, startAt, onFirstAudio) {
-  if (!onFirstAudio) return;
-  onFirstAudio(performance.now() + Math.max(0, startAt - context.currentTime) * 1000);
-}
-
-function playCachedGeminiPcm(context, pcmBytes, spokenText, onFirstAudio = null) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const source = context.createBufferSource();
-    const finish = (completed) => {
-      if (settled) return;
-      settled = true;
-      state.streamingSources.delete(source);
-      if (state.streamingPlaybackResolve === finish) state.streamingPlaybackResolve = null;
-      if (completed) state.lastSpokenText = spokenText;
-      resolve(completed);
-    };
-
-    state.streamingPlaybackResolve = finish;
-    source.buffer = createAudioBufferFromPcm(context, pcmBytes);
-    source.connect(context.destination);
-    state.streamingSources.add(source);
-    source.onended = () => finish(true);
-    const startAt = context.currentTime + 0.008;
-    source.start(startAt);
-    markFirstAudio(context, startAt, onFirstAudio);
-  });
-}
-
-// Starts generating the repetition voice. Audio accumulates in the returned
-// object even before anything plays, so it can be started early (on Deepgram's
-// "probable end of turn") and played the moment the turn is confirmed.
-function startGeminiStream(spokenText) {
-  const stream = {
-    text: spokenText,
-    key: ttsCacheKey(spokenText),
-    controller: new AbortController(),
-    chunks: [],
-    totalBytes: 0,
-    done: false,
-    error: null,
-    timedOut: "",
-    listener: null,
-  };
-  let watchdog = null;
-  const armWatchdog = (delay, reason) => {
-    clearTimeout(watchdog);
-    watchdog = setTimeout(() => {
-      stream.timedOut = reason;
-      stream.controller.abort();
-    }, delay);
-  };
-  armWatchdog(TTS_FIRST_AUDIO_TIMEOUT_MS, "did not start in time");
-
-  (async () => {
-    const response = await fetch("./api/tts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text: spokenText,
-        model: GEMINI_TTS_MODEL,
-        voice: state.repetitionVoice,
-        style: "grounded",
-        stream: true,
-      }),
-      signal: stream.controller.signal,
-    });
-    if (!response.ok) {
-      const details = await response.json().catch(() => ({}));
-      throw new Error(details.error || `Gemini voice service returned ${response.status}.`);
-    }
-    if (!response.body) throw new Error("Gemini returned no audio stream.");
-
-    const reader = response.body.getReader();
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value?.byteLength) continue;
-      stream.chunks.push(Uint8Array.from(value));
-      stream.totalBytes += value.byteLength;
-      armWatchdog(TTS_STALL_TIMEOUT_MS, "stalled");
-      stream.listener?.();
-    }
-    if (!stream.totalBytes) throw new Error("Gemini returned no audio.");
-    cacheGeminiPcm(stream.key, stream.chunks, stream.totalBytes);
-  })()
-    .catch((error) => {
-      if (stream.timedOut) {
-        stream.error = new Error(`Gemini voice ${stream.timedOut}.`);
-        stream.error.name = "TimeoutError";
-      } else {
-        stream.error = error;
-      }
-    })
-    .finally(() => {
-      clearTimeout(watchdog);
-      stream.done = true;
-      stream.listener?.();
-    });
-
-  return stream;
-}
-
-function playGeminiStream(context, stream, onFirstAudio = null) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let consumed = 0;
-    let pendingByte = null;
-    let activeSourceCount = 0;
-    let nextStartTime = 0;
-
-    const release = () => {
-      stream.listener = null;
-      if (state.streamingPlaybackResolve === finish) state.streamingPlaybackResolve = null;
-      if (state.speechAbortController === stream.controller) state.speechAbortController = null;
-    };
-    const finish = (completed) => {
-      if (settled) return;
-      settled = true;
-      release();
-      if (completed) state.lastSpokenText = stream.text;
-      resolve(completed);
-    };
-    const fail = (error) => {
-      if (settled) return;
-      settled = true;
-      release();
-      reject(error);
-    };
-
-    const schedulePcm = (chunk) => {
-      let bytes = chunk;
-      if (pendingByte !== null) {
-        const joined = new Uint8Array(chunk.byteLength + 1);
-        joined[0] = pendingByte;
-        joined.set(chunk, 1);
-        bytes = joined;
-        pendingByte = null;
-      }
-      if (bytes.byteLength % 2 === 1) {
-        pendingByte = bytes[bytes.byteLength - 1];
-        bytes = bytes.subarray(0, bytes.byteLength - 1);
-      }
-      if (!bytes.byteLength) return;
-
-      const audioBuffer = createAudioBufferFromPcm(context, bytes);
-      const source = context.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(context.destination);
-      const isFirstChunk = nextStartTime === 0;
-      const startAt = Math.max(nextStartTime, context.currentTime + (isFirstChunk ? 0.02 : 0.012));
-      nextStartTime = startAt + audioBuffer.duration;
-      activeSourceCount += 1;
-      state.streamingSources.add(source);
-      source.onended = () => {
-        state.streamingSources.delete(source);
-        activeSourceCount -= 1;
-        pump();
-      };
-      source.start(startAt);
-      if (isFirstChunk) markFirstAudio(context, startAt, onFirstAudio);
-    };
-
-    function pump() {
-      if (settled) return;
-      while (consumed < stream.chunks.length) schedulePcm(stream.chunks[consumed++]);
-      if (!stream.done) return;
-      if (stream.error && nextStartTime === 0) {
-        if (stream.error.name === "AbortError") finish(false);
-        else fail(stream.error);
-        return;
-      }
-      if (activeSourceCount === 0) finish(true);
-    }
-
-    state.streamingPlaybackResolve = finish;
-    state.speechAbortController = stream.controller;
-    stream.listener = pump;
-    pump();
-  });
-}
-
-async function speakGemini(text, { prefetched = null, onFirstAudio = null } = {}) {
-  const spokenText = normalizeSpokenText(text);
-  const context = getSpeechAudioContext();
-  if (!context) throw new Error("Web Audio is unavailable.");
-  const key = ttsCacheKey(spokenText);
-  const usablePrefetch = prefetched && prefetched.key === key && !(prefetched.done && prefetched.error);
-  if (prefetched && !usablePrefetch) prefetched.controller.abort();
-
-  const cachedPcm = state.ttsAudioCache.get(key);
-  if (cachedPcm) {
-    if (usablePrefetch && !prefetched.done) prefetched.controller.abort();
-    return playCachedGeminiPcm(context, cachedPcm, spokenText, onFirstAudio);
-  }
-  const stream = usablePrefetch ? prefetched : startGeminiStream(spokenText);
-  return playGeminiStream(context, stream, onFirstAudio);
-}
-
-// Called on Deepgram's "probable end of turn": prepare the voice in advance.
+// Called on Deepgram's "probable end of turn": prepare the repetition in advance.
 function prefetchRepetition(userText) {
   if (!state.isActive || state.isSpeaking || state.recognitionPauseRequested) return;
   if (!isMeaningfulTranscript(userText)) return;
-  const spokenText = normalizeSpokenText(convertPronouns(userText, state.lang));
-  const key = ttsCacheKey(spokenText);
-  if (state.ttsPrefetch?.key === key) return;
-  cancelTtsPrefetch();
-  if (state.ttsAudioCache.has(key)) return;
-  state.ttsPrefetch = startGeminiStream(spokenText);
-}
-
-function cancelTtsPrefetch() {
-  state.ttsPrefetch?.controller.abort();
-  state.ttsPrefetch = null;
-}
-
-function takeTtsPrefetch() {
-  const prefetched = state.ttsPrefetch;
-  state.ttsPrefetch = null;
-  return prefetched;
+  repetitionVoice.prefetch(convertPronouns(cleanTranscript(userText), state.lang));
 }
 
 // In the browser console: emergeVoiceStats() prints the repetition latency summary.
@@ -1617,24 +1305,20 @@ function speakBrowser(text) {
     )) || voices.find((voice) => voice.lang.startsWith(langPrefix) && !voice.localService) || voices.find((voice) => voice.lang.startsWith(langPrefix));
     if (preferredVoice) utterance.voice = preferredVoice;
 
-    utterance.onend = () => {
-      state.lastSpokenText = normalizeSpokenText(text);
-      resolve();
-    };
+    utterance.onend = resolve;
     utterance.onerror = resolve;
     speechSynthesis.speak(utterance);
   });
 }
 
-async function speakText(text, statusMessage = null, { prefetched = null, onFirstAudio = null } = {}) {
+async function speakText(text, statusMessage = null, { onFirstAudio = null } = {}) {
   stopSpeechPlayback();
   state.isSpeaking = true;
-  updateButton();
   updatePageCopy();
   setStatus(statusMessage || t("speaking"));
 
   try {
-    await speakGemini(text, { prefetched, onFirstAudio });
+    await repetitionVoice.speak(text, { onFirstAudio });
   } catch (error) {
     console.error("TTS error:", error);
     if (error.name !== "AbortError") {
@@ -1650,7 +1334,6 @@ async function speakText(text, statusMessage = null, { prefetched = null, onFirs
     }
   } finally {
     state.isSpeaking = false;
-    updateButton();
     updatePageCopy();
     if (state.isActive) {
       scheduleRecognitionRestart(50);
@@ -1660,7 +1343,7 @@ async function speakText(text, statusMessage = null, { prefetched = null, onFirs
 
 function stopVoiceCapture() {
   state.isActive = false;
-  cancelTtsPrefetch();
+  repetitionVoice.cancelPrefetch();
   clearRecognitionInterim();
   clearRecognitionWatchdog();
   if (state.recognition) {
@@ -1679,7 +1362,6 @@ function stopVoiceCapture() {
   stopSpeechPlayback();
   state.isSpeaking = false;
   document.body.classList.remove("session-active");
-  state.lastSpokenText = "";
   state.recognitionPauseRequested = false;
   state.recognitionRecoveryRequested = false;
   state.recognitionCycleId = 0;
@@ -1688,7 +1370,6 @@ function stopVoiceCapture() {
     clearTimeout(state.recognitionRestartTimer);
     state.recognitionRestartTimer = null;
   }
-  updateButton();
 }
 
 function stopSession() {
@@ -1703,11 +1384,9 @@ function startVoiceCapture() {
   }
   state.isActive = true;
   document.body.classList.add("session-active");
-  state.lastSpokenText = "";
   state.recognitionPauseRequested = false;
   state.recognitionCycleId = 0;
   state.recognitionHandledCycleId = -1;
-  updateButton();
   setStatus(state.recognitionProvider === "browser" || !state.deepgramSupported ? t("listening") : t("voiceConnecting"));
   startRecognition();
 }
@@ -1739,6 +1418,9 @@ async function startTimedSession() {
   }
   const hasOpeningRecording = Boolean(GUIDANCE_AUDIO[state.openingMode]);
   showPracticeOpening(!hasOpeningRecording);
+  // Warm everything up during the opening so the first repetition is as fast as the next ones.
+  getSharedAudioContext();
+  repetitionVoice.warmUp();
   prepareVoiceRecognition();
 
   if (!hasOpeningRecording) return;
@@ -2014,7 +1696,6 @@ function endGroundingGuidance() {
   state.groundingCycleId += 1;
   stopSpeechPlayback();
   state.isSpeaking = false;
-  updateButton();
   showSupportChoices();
 }
 
@@ -2059,7 +1740,7 @@ function openGuideFromPractice() {
   state.guideReturnToPractice = true;
   if (state.isActive) {
     pauseRecognitionForTts();
-    cancelTtsPrefetch();
+    repetitionVoice.cancelPrefetch();
     state.isActive = false;
   }
   stopSpeechPlayback();
@@ -2067,7 +1748,6 @@ function openGuideFromPractice() {
   state.recognitionPauseRequested = false;
   document.body.classList.remove("session-active");
   setView("intro", { returnToPractice: true });
-  updateButton();
   updateIntroReturnButton();
 }
 
@@ -2082,7 +1762,6 @@ function returnFromGuide() {
   if (shouldResumePractice) {
     state.isActive = true;
     document.body.classList.add("session-active");
-    updateButton();
     scheduleRecognitionRestart(150);
     setStatus(t("listening"));
   }
@@ -2105,7 +1784,7 @@ function handleRecognizedText(userText, turnEndedAt = performance.now()) {
 
   // A lone "um", a cough or silence: keep listening instead of repeating it.
   if (!isMeaningfulTranscript(userText)) {
-    cancelTtsPrefetch();
+    repetitionVoice.cancelPrefetch();
     return;
   }
 
@@ -2116,10 +1795,9 @@ function handleRecognizedText(userText, turnEndedAt = performance.now()) {
   addBubble("user", spokenByUser);
   addBubble("voice", converted);
   pauseRecognitionForTts();
-  const prefetched = takeTtsPrefetch();
+  const preparedEarly = repetitionVoice.hasPrefetchFor(converted);
   speakText(converted, null, {
-    prefetched,
-    onFirstAudio: (startedAt) => recordRepetitionLatency(startedAt - turnEndedAt, Boolean(prefetched && !prefetched.error)),
+    onFirstAudio: (startedAt) => recordRepetitionLatency(startedAt - turnEndedAt, preparedEarly),
   });
 }
 
@@ -2204,7 +1882,6 @@ function initSpeechRecognition() {
       setStatus(t("noMic"));
       state.isActive = false;
       document.body.classList.remove("session-active");
-      updateButton();
       return;
     }
     if (event.error === "phrases-not-supported") {
@@ -2427,6 +2104,10 @@ function initUi() {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && state.view === "breathing") {
       setView("support");
+    }
+    if (!document.hidden && state.isActive) {
+      getSharedAudioContext();
+      state.deepgramRecognition?.wake();
     }
   });
   document.addEventListener("keydown", (event) => {

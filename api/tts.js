@@ -1,5 +1,7 @@
 "use strict";
 
+const { applyCors, createRateLimiter, parseJsonBody, sendJson } = require("./_lib/http.js");
+
 const ALLOWED_MODELS = new Set([
   "gemini-3.8-flash-tts",
   "gemini-3.8-flash-lite-tts",
@@ -16,68 +18,20 @@ const ALLOWED_VOICES = new Set([
   "Iapetus",
 ]);
 
+// Delivery instructions sent with every sentence. Gemini TTS follows them
+// literally: strict rules ("never…", "clear falling cadence") tend to sound
+// performed, so the default "reflective" preset describes a person instead.
 const STYLE_PRESETS = {
+  reflective: "Speak like a calm, attentive friend quietly saying back what they just heard: plain, sincere and unhurried, at an easy conversational pace. Understated and natural, never acted or emphasized. Let the sentence settle simply at the end.",
   grounded: "Brisk natural conversational pace. Calm declarative delivery with a clear falling cadence. Never use rising or questioning intonation. No dramatic pauses.",
   neutral: "Natural, clear and emotionally neutral. Conversational pace, with no theatrical emphasis.",
 };
 
-const WINDOW_MS = 10 * 60 * 1000;
-// A 60-minute session can repeat every few seconds, and the voice may be prepared
-// early (then discarded) when the speaker resumes, so allow headroom.
-const MAX_REQUESTS_PER_WINDOW = 600;
-const requestBuckets = new Map();
-
-function sendJson(response, status, payload) {
-  response.status(status).json(payload);
-}
-
-function getClientAddress(request) {
-  const forwarded = request.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded) return forwarded.split(",")[0].trim();
-  return request.socket?.remoteAddress || "unknown";
-}
-
-function isWithinRateLimit(request) {
-  const now = Date.now();
-  const address = getClientAddress(request);
-  const bucket = requestBuckets.get(address);
-  if (!bucket || now - bucket.startedAt >= WINDOW_MS) {
-    requestBuckets.set(address, { startedAt: now, count: 1 });
-    return true;
-  }
-  bucket.count += 1;
-  return bucket.count <= MAX_REQUESTS_PER_WINDOW;
-}
-
-function configuredOrigins() {
-  const defaults = [
-    "https://alexiaperi.github.io",
-    "https://alexiaperineau.com",
-    "https://www.alexiaperineau.com",
-    "https://emotionalappv1.vercel.app",
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-  ];
-  const fromEnvironment = (process.env.ALLOWED_ORIGINS || "")
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean);
-  if (process.env.VERCEL_URL) {
-    fromEnvironment.push(`https://${process.env.VERCEL_URL}`);
-  }
-  return new Set([...defaults, ...fromEnvironment]);
-}
-
-function applyCors(request, response) {
-  const origin = request.headers.origin;
-  if (!origin) return true;
-  if (!configuredOrigins().has(origin)) return false;
-  response.setHeader("Access-Control-Allow-Origin", origin);
-  response.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  response.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  response.setHeader("Vary", "Origin");
-  return true;
-}
+// A 60-minute session can repeat every few seconds, and a sentence may be
+// prepared early then discarded when the speaker resumes: allow headroom.
+const isWithinRateLimit = createRateLimiter({ maxRequests: 600, windowMs: 10 * 60 * 1000 });
+// The voice lab is also served from GitHub Pages.
+const EXTRA_ORIGINS = ["https://alexiaperi.github.io"];
 
 function findAudio(output) {
   const steps = Array.isArray(output?.steps) ? output.steps : [];
@@ -193,22 +147,24 @@ async function streamGeminiAudio(apiKey, payload, response) {
 }
 
 async function handler(request, response) {
-  if (!applyCors(request, response)) {
+  if (!applyCors(request, response, EXTRA_ORIGINS)) {
     return sendJson(response, 403, { error: "Origin not allowed." });
   }
 
   if (request.method === "OPTIONS") return response.status(204).end();
   if (request.method !== "POST") return sendJson(response, 405, { error: "Method not allowed." });
+  const body = parseJsonBody(request);
+  // Sent at the start of a session so the first sentence does not pay for a cold start.
+  if (body.warmup === true) return response.status(204).end();
   if (!isWithinRateLimit(request)) return sendJson(response, 429, { error: "Too many voice requests. Try again shortly." });
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return sendJson(response, 503, { error: "Gemini TTS has not been configured yet." });
 
-  const body = request.body && typeof request.body === "object" ? request.body : {};
   const text = typeof body.text === "string" ? body.text.trim() : "";
   const model = typeof body.model === "string" ? body.model : "gemini-3.8-flash-tts";
   const voice = typeof body.voice === "string" ? body.voice : "Achird";
-  const style = STYLE_PRESETS[body.style] || STYLE_PRESETS.grounded;
+  const style = STYLE_PRESETS[body.style] || STYLE_PRESETS.reflective;
   const wantsStreamingAudio = body.stream === true;
 
   if (!text || text.length > 320) {

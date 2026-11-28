@@ -125,7 +125,7 @@ async function playVoice(voice, button) {
           text: dom.sampleSelect.value,
           model: state.model,
           voice: voice.id,
-          style: "grounded",
+          style: new URLSearchParams(window.location.search).get("style") || "reflective",
         }),
         signal: state.requestController.signal,
       });

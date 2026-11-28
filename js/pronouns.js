@@ -276,17 +276,3 @@ export function convertPronounsEN(text) {
 export function convertPronouns(text, lang) {
   return lang === "fr" ? convertPronounsFR(text) : convertPronounsEN(text);
 }
-
-export function isLikelyEcho(userText, lastSpokenText) {
-  if (!lastSpokenText) return false;
-
-  const spoken = normalizeForMatch(lastSpokenText);
-  const heard = normalizeForMatch(userText);
-  if (!spoken || !heard) return false;
-  if (heard === spoken || heard.includes(spoken) || spoken.includes(heard)) return true;
-
-  const spokenWords = spoken.split(" ");
-  const heardWords = heard.split(" ");
-  const overlap = heardWords.filter((word) => spokenWords.includes(word)).length;
-  return overlap >= Math.max(2, Math.ceil(heardWords.length * 0.7));
-}

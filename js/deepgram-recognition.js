@@ -132,10 +132,14 @@ export class DeepgramRecognition {
     this.pendingAudioBytes = 0;
   }
 
+  // Opens the microphone and the connection ahead of time (e.g. during the
+  // opening guidance) so the first sentence is not slowed down by setup.
   async prepare() {
     this.shouldRun = true;
     this.captureEnabled = false;
+    this.pausedAt = performance.now();
     await this.ensureAudioInput();
+    this.ensureConnection().catch((error) => this.onError(error));
   }
 
   async resume() {
@@ -178,7 +182,10 @@ export class DeepgramRecognition {
     }
 
     this.closeSocket("Practice ended");
+    await this.releaseAudioInput();
+  }
 
+  async releaseAudioInput() {
     if (this.processorNode?.port) this.processorNode.port.onmessage = null;
     this.processorNode?.disconnect();
     this.sourceNode?.disconnect();
@@ -186,12 +193,39 @@ export class DeepgramRecognition {
     this.processorNode = null;
     this.sourceNode = null;
     this.silentGainNode = null;
-    this.mediaStream?.getTracks().forEach((track) => track.stop());
+    this.mediaStream?.getTracks().forEach((track) => {
+      track.onended = null;
+      track.stop();
+    });
     this.mediaStream = null;
-    if (this.audioContext && this.audioContext.state !== "closed") {
-      await this.audioContext.close().catch(() => {});
-    }
+    const context = this.audioContext;
     this.audioContext = null;
+    if (context && context.state !== "closed") await context.close().catch(() => {});
+  }
+
+  // The microphone can disappear mid-session (headphones unplugged, another
+  // app taking it, the phone locking). Reopen it instead of going silent.
+  async recoverAudioInput() {
+    if (!this.shouldRun) return;
+    await this.releaseAudioInput();
+    if (!this.shouldRun) return;
+    try {
+      await this.ensureAudioInput();
+    } catch (error) {
+      this.onError(error);
+    }
+  }
+
+  // Call when the page becomes visible again: mobile browsers suspend audio in the background.
+  async wake() {
+    if (!this.shouldRun) return;
+    if (!this.mediaStream?.active) {
+      await this.recoverAudioInput();
+      return;
+    }
+    if (this.audioContext && this.audioContext.state !== "running") {
+      await this.audioContext.resume?.().catch(() => {});
+    }
   }
 
   closeSocket(reason) {
@@ -243,6 +277,11 @@ export class DeepgramRecognition {
       return;
     }
     this.mediaStream = mediaStream;
+    mediaStream.getAudioTracks().forEach((track) => {
+      track.onended = () => {
+        if (this.mediaStream === mediaStream) this.recoverAudioInput();
+      };
+    });
 
     const AudioContext = window.AudioContext || window.webkitAudioContext;
     this.audioContext = new AudioContext({ latencyHint: "interactive" });
