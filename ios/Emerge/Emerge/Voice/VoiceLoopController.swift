@@ -67,6 +67,10 @@ final class VoiceLoopController {
     private var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
     private var resultTask: Task<Void, Never>?
     private var endpointTask: Task<Void, Never>?
+    private var audioObservers: [NSObjectProtocol] = []
+    /// Set when the audio route changed while the app was speaking: the
+    /// pipeline prepared during speech used the old microphone format.
+    private var needsPipelineRebuild = false
     private var pipelinePreparationTask: Task<PreparedCapture, Error>?
     private var finalizedText = ""
     private var volatileText = ""
@@ -130,6 +134,7 @@ final class VoiceLoopController {
                 phase = .stopped
                 return
             }
+            observeAudioDisruptions()
             try await startListening(generation: generation)
         } catch is CancellationError {
             return
@@ -142,6 +147,7 @@ final class VoiceLoopController {
         guard isSessionActive || phase != .idle else { return }
         sessionGeneration &+= 1
         isSessionActive = false
+        stopObservingAudioDisruptions()
         endpointTask?.cancel()
         endpointTask = nil
         pipelinePreparationTask?.cancel()
@@ -423,6 +429,12 @@ final class VoiceLoopController {
             return
         }
         do {
+            if needsPipelineRebuild {
+                preparationTask.cancel()
+                pipelinePreparationTask = nil
+                await rebuildListening(generation: generation)
+                return
+            }
             let preparedCapture = try await preparationTask.value
             pipelinePreparationTask = nil
             try beginAudioCapture(preparedCapture, generation: generation)
@@ -532,10 +544,76 @@ final class VoiceLoopController {
         isSessionActive && generation == sessionGeneration
     }
 
+    // MARK: - Audio disruptions (phone call, Siri, headphones plugged or unplugged)
+
+    private func observeAudioDisruptions() {
+        stopObservingAudioDisruptions()
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        let recover: @Sendable (Notification) -> Void = { [weak self] notification in
+            if notification.name == AVAudioSession.interruptionNotification {
+                let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                guard rawType == AVAudioSession.InterruptionType.ended.rawValue else { return }
+            }
+            Task { @MainActor in self?.recoverFromAudioDisruption() }
+        }
+        audioObservers = [
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main, using: recover),
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main, using: recover),
+            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: .main, using: recover)
+        ]
+    }
+
+    private func stopObservingAudioDisruptions() {
+        audioObservers.forEach(NotificationCenter.default.removeObserver)
+        audioObservers = []
+    }
+
+    /// The system stops the audio engine on these events. Without this, the
+    /// session would keep "listening" to a dead microphone.
+    private func recoverFromAudioDisruption() {
+        guard isSessionActive else { return }
+        let generation = sessionGeneration
+        switch phase {
+        case .listening:
+            Task { await rebuildListening(generation: generation) }
+        case .speaking, .processing:
+            stopAudioCapture()
+            needsPipelineRebuild = true
+        default:
+            break
+        }
+    }
+
+    /// Restarts the microphone and speech analyzer from scratch for the current session.
+    private func rebuildListening(generation: Int) async {
+        guard isCurrentSession(generation) else { return }
+        needsPipelineRebuild = false
+        endpointTask?.cancel()
+        endpointTask = nil
+        stopAudioCapture()
+        resultTask?.cancel()
+        resultTask = nil
+        if let analyzer {
+            await analyzer.cancelAndFinishNow()
+        }
+        analyzer = nil
+        phase = .preparing
+        do {
+            try configureRecordingAudioSession()
+            try await startListening(generation: generation)
+        } catch is CancellationError {
+            return
+        } catch {
+            await fail(error, generation: generation)
+        }
+    }
+
     private func fail(_ error: Error, generation: Int) async {
         guard generation == sessionGeneration else { return }
         sessionGeneration &+= 1
         isSessionActive = false
+        stopObservingAudioDisruptions()
         endpointTask?.cancel()
         endpointTask = nil
         pipelinePreparationTask?.cancel()
