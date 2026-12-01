@@ -34,7 +34,7 @@
 - Page pratique : phrase centrale `Tout ce que tu ressens est bienvenu` / `Everything you feel is welcome`.
 - Pages Guide/FAQ : éviter les titres répétitifs en haut des cartes ; la FAQ n'a pas besoin d'un titre `FAQ` en plus de l'onglet.
 - Gestion Git : Codex doit gérer les commits/push régulièrement après les blocs de travail stables. Les instructions persistantes sont dans `AGENTS.md`.
-- Textes Guide/FAQ : modifier directement `js/app-config.js`, dans `introReadText` et `faqItems` pour chaque langue.
+- Textes Guide/FAQ : modifier directement `js/core/app-config.js`, dans `introReadText` et `faqItems` pour chaque langue.
 - L'app finale sera native en SwiftUI ; Capacitor n'est plus la stratégie cible.
 - Cible de la première bêta : iPhone 15 ou plus récent avec iOS 26 ou plus récent.
 - La première bêta demande une connexion internet afin de garder Deepgram disponible pendant l'évaluation.

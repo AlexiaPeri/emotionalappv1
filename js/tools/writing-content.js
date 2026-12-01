@@ -1,4 +1,4 @@
-import { I18N } from "./app-config.js";
+import { I18N } from "../core/app-config.js";
 
 function lines(...values) {
   return values.filter(Boolean).join("\n");

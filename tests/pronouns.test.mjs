@@ -5,7 +5,7 @@ import {
   convertPronounsEN,
   convertPronounsFR,
   isMeaningfulTranscript,
-} from "../js/pronouns.js";
+} from "../js/voice/pronouns.js";
 
 // Same phrases as ios/Emerge/EmergeTests/PronounTransformerTests.swift.
 const ENGLISH_CASES = [

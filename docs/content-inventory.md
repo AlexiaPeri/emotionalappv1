@@ -46,6 +46,6 @@ Les brouillons du studio sont stockés dans le navigateur de l'utilisateur et ne
 - Les mots de l'utilisateur ne doivent jamais être reformulés par un LLM pendant la répétition.
 - Les boutons et messages système doivent toujours indiquer une action claire.
 - Les textes de soutien doivent rester simples, concrets et non alarmants.
-- Toute modification validée doit ensuite être reportée dans `js/app-config.js` ou dans les futurs fichiers audio de l'app native.
+- Toute modification validée doit ensuite être reportée dans `js/core/app-config.js` ou dans les futurs fichiers audio de l'app native.
 
 Les quatre scripts d'enregistrement anglais validés se trouvent dans [`english-v1-recording-scripts.md`](english-v1-recording-scripts.md).

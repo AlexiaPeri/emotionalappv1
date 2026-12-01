@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { prepareTextForSpeech } from "../js/repetition-voice.js";
+import { prepareTextForSpeech } from "../js/voice/repetition-voice.js";
 
 test("a sentence always ends with punctuation before it is spoken", () => {
   assert.equal(prepareTextForSpeech("You feel lost"), "You feel lost.");
